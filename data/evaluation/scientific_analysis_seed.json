@@ -1,0 +1,80 @@
+[
+  {
+    "id": "page-aware-retrieval-study",
+    "text": "[PAGE 1]\nThis study aims to assess evidence-linked graph retrieval for scientific papers. The main problem is that existing approaches are limited by missing page-level provenance.\n[PAGE 2]\nWe find that provenance links improve retrieval precision in the curated benchmark. Our main contribution is an evidence-linked retrieval framework. More research is needed to evaluate larger and multilingual corpora. A limitation is that the experiment uses a small sample.",
+    "expected": {
+      "research_objectives": [
+        {
+          "text": "This study aims to assess evidence-linked graph retrieval for scientific papers.",
+          "page": 1
+        }
+      ],
+      "research_problems": [
+        {
+          "text": "The main problem is that existing approaches are limited by missing page-level provenance.",
+          "page": 1
+        }
+      ],
+      "research_findings": [
+        {
+          "text": "We find that provenance links improve retrieval precision in the curated benchmark.",
+          "page": 2
+        }
+      ],
+      "research_gaps": [
+        {
+          "text": "More research is needed to evaluate larger and multilingual corpora.",
+          "page": 2
+        }
+      ],
+      "limitations_and_future_work": [
+        {
+          "text": "More research is needed to evaluate larger and multilingual corpora.",
+          "page": 2
+        },
+        {
+          "text": "A limitation is that the experiment uses a small sample.",
+          "page": 2
+        }
+      ],
+      "author_contributions": [
+        {
+          "text": "Our main contribution is an evidence-linked retrieval framework.",
+          "page": 2
+        }
+      ]
+    }
+  },
+  {
+    "id": "passage-ranking-study",
+    "text": "[PAGE 3]\nWe investigate how ranking papers by evidence changes scientific literature retrieval quality. The problem is that long research papers often omit page-level evidence provenance.\n[PAGE 4]\nOur results show that evidence-linked ranking improves recall on this small benchmark. Future work should test the approach on additional datasets.",
+    "expected": {
+      "research_objectives": [
+        {
+          "text": "We investigate how ranking papers by evidence changes scientific literature retrieval quality.",
+          "page": 3
+        }
+      ],
+      "research_problems": [
+        {
+          "text": "The problem is that long research papers often omit page-level evidence provenance.",
+          "page": 3
+        }
+      ],
+      "research_findings": [
+        {
+          "text": "Our results show that evidence-linked ranking improves recall on this small benchmark.",
+          "page": 4
+        }
+      ],
+      "research_gaps": [],
+      "limitations_and_future_work": [
+        {
+          "text": "Future work should test the approach on additional datasets.",
+          "page": 4
+        }
+      ],
+      "author_contributions": []
+    }
+  }
+]
