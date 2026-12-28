@@ -27,6 +27,8 @@ def upgrade() -> None:
         "paper_folder_items",
         "paper_notes",
         "followed_researchers",
+        "weekly_digests",
+        "login_attempt_buckets",
     }
     Base.metadata.create_all(
         bind=bind,

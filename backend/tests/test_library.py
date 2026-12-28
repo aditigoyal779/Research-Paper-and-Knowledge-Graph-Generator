@@ -179,3 +179,56 @@ def test_followed_researcher_feed_uses_workspace_papers(tenant_test_context):
         f"/api/v1/library/researchers/{researcher['id']}/follow"
     ).status_code == 204
     assert client.get("/api/v1/library/feed").json() == []
+
+
+def test_folder_nesting_rejects_cross_user_moves_and_cycles(tenant_test_context):
+    client, _, _ = tenant_test_context
+    parent = client.post("/api/v1/library/folders", json={"name": "Review"})
+    child = client.post(
+        "/api/v1/library/folders",
+        json={"name": "Methods", "parent_id": parent.json()["id"]},
+    )
+    assert parent.status_code == 201
+    assert child.status_code == 201
+    assert child.json()["parent_id"] == parent.json()["id"]
+
+    cycle = client.patch(
+        f"/api/v1/library/folders/{parent.json()['id']}",
+        json={"parent_id": child.json()["id"]},
+    )
+    assert cycle.status_code == 422
+
+    root = client.patch(
+        f"/api/v1/library/folders/{child.json()['id']}",
+        json={"parent_id": None},
+    )
+    assert root.status_code == 200
+    assert root.json()["parent_id"] is None
+
+
+def test_folder_listing_batches_paper_membership_queries(
+    tenant_test_context,
+):
+    from sqlalchemy import event
+
+    client, test_sessions, _ = tenant_test_context
+    for name in ("Methods", "Datasets", "Evaluation"):
+        response = client.post("/api/v1/library/folders", json={"name": name})
+        assert response.status_code == 201
+
+    membership_queries = []
+    bind = test_sessions.kw["bind"]
+
+    def record_membership_query(connection, cursor, statement, parameters, context, executemany):
+        if "paper_folder_items" in statement.lower():
+            membership_queries.append(statement)
+
+    event.listen(bind, "before_cursor_execute", record_membership_query)
+    try:
+        response = client.get("/api/v1/library/folders")
+    finally:
+        event.remove(bind, "before_cursor_execute", record_membership_query)
+
+    assert response.status_code == 200
+    assert len(response.json()) == 3
+    assert len(membership_queries) == 1

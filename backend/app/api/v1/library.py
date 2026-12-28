@@ -59,20 +59,40 @@ def _owned_folder(db: Session, folder_id: int, principal: Principal) -> PaperFol
     return folder
 
 
-def _folder_payload(db: Session, folder: PaperFolder) -> dict:
-    paper_ids = db.scalars(
-        select(PaperFolderItem.paper_id)
-        .where(PaperFolderItem.folder_id == folder.id)
-        .order_by(PaperFolderItem.created_at, PaperFolderItem.paper_id)
+def _folder_payloads(db: Session, folders: list[PaperFolder]) -> list[dict]:
+    if not folders:
+        return []
+
+    folder_ids = [folder.id for folder in folders]
+    paper_rows = db.execute(
+        select(PaperFolderItem.folder_id, PaperFolderItem.paper_id)
+        .where(PaperFolderItem.folder_id.in_(folder_ids))
+        .order_by(
+            PaperFolderItem.folder_id,
+            PaperFolderItem.created_at,
+            PaperFolderItem.paper_id,
+        )
     ).all()
-    return {
-        "id": folder.id,
-        "name": folder.name,
-        "color": folder.color,
-        "paper_count": len(paper_ids),
-        "paper_ids": list(paper_ids),
-        "created_at": folder.created_at,
-    }
+    paper_ids_by_folder: dict[int, list[int]] = {folder_id: [] for folder_id in folder_ids}
+    for folder_id, paper_id in paper_rows:
+        paper_ids_by_folder[folder_id].append(paper_id)
+
+    return [
+        {
+            "id": folder.id,
+            "name": folder.name,
+            "color": folder.color,
+            "parent_id": folder.parent_id,
+            "paper_count": len(paper_ids_by_folder[folder.id]),
+            "paper_ids": paper_ids_by_folder[folder.id],
+            "created_at": folder.created_at,
+        }
+        for folder in folders
+    ]
+
+
+def _folder_payload(db: Session, folder: PaperFolder) -> dict:
+    return _folder_payloads(db, [folder])[0]
 
 
 def _researcher_rows(db: Session, principal: Principal):
@@ -264,7 +284,7 @@ def list_folders(
         )
         .order_by(PaperFolder.name, PaperFolder.id)
     ).all()
-    return [_folder_payload(db, folder) for folder in folders]
+    return _folder_payloads(db, folders)
 
 
 @router.post(
@@ -285,9 +305,12 @@ def create_folder(
         user_id=principal.user_id,
         name=name,
         color=request.color.strip(),
+        parent_id=request.parent_id,
     )
     if not folder.color:
         raise HTTPException(status_code=422, detail="Folder color cannot be blank.")
+    if request.parent_id is not None:
+        _owned_folder(db, request.parent_id, principal)
     db.add(folder)
     try:
         db.commit()
@@ -318,6 +341,20 @@ def update_folder(
         if not color:
             raise HTTPException(status_code=422, detail="Folder color cannot be blank.")
         folder.color = color
+    if "parent_id" in request.model_fields_set:
+        if request.parent_id == folder.id:
+            raise HTTPException(status_code=422, detail="A folder cannot contain itself.")
+        parent_id = request.parent_id
+        visited: set[int] = set()
+        while parent_id is not None:
+            if parent_id == folder.id:
+                raise HTTPException(status_code=422, detail="A folder cannot be moved into its descendant.")
+            if parent_id in visited:
+                raise HTTPException(status_code=409, detail="The folder hierarchy contains a cycle.")
+            visited.add(parent_id)
+            parent = _owned_folder(db, parent_id, principal)
+            parent_id = parent.parent_id
+        folder.parent_id = request.parent_id
     try:
         db.commit()
     except IntegrityError:

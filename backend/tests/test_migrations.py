@@ -19,6 +19,13 @@ def _upgrade(database_path: Path) -> None:
     command.upgrade(config, "head")
 
 
+def _downgrade(database_path: Path, revision: str) -> None:
+    backend_dir = Path(__file__).resolve().parents[1]
+    config = Config(str(backend_dir / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_dir / "alembic"))
+    command.downgrade(config, revision)
+
+
 def test_migration_backfills_legacy_rows_and_scopes_deduplication(
     tmp_path,
     monkeypatch,
@@ -126,8 +133,73 @@ def test_migration_creates_fresh_schema(tmp_path, monkeypatch):
             assert inspect(connection).has_table("paper_folder_items")
             assert inspect(connection).has_table("paper_notes")
             assert inspect(connection).has_table("followed_researchers")
+            assert inspect(connection).has_table("weekly_digests")
+            assert inspect(connection).has_table("login_attempt_buckets")
             assert connection.execute(
                 text("SELECT slug FROM tenants")
             ).scalar_one() == "default"
+    finally:
+        engine.dispose()
+
+
+def test_source_metadata_migration_downgrades_cleanly(tmp_path, monkeypatch):
+    database_path = tmp_path / "roundtrip.sqlite"
+    engine = create_engine(f"sqlite:///{database_path}")
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{database_path}")
+    try:
+        _upgrade(database_path)
+        with engine.begin() as connection:
+            connection.execute(text(
+                "INSERT INTO papers "
+                "(tenant_id, title, filename, sha256, storage_path, page_count, "
+                "extracted_text, status, created_at, source, cited_by_count, "
+                "authors, topics, referenced_works) "
+                "VALUES (1, 'Metadata only', NULL, NULL, NULL, 0, '', "
+                "'metadata_only', CURRENT_TIMESTAMP, 'openalex', 0, '[]', '[]', '[]')"
+            ))
+        with pytest.raises(RuntimeError, match="metadata-only papers"):
+            _downgrade(database_path, "0002_private_library")
+        with engine.begin() as connection:
+            connection.execute(text("DELETE FROM papers WHERE status = 'metadata_only'"))
+        _downgrade(database_path, "0002_private_library")
+        with engine.connect() as connection:
+            paper_columns = {item["name"] for item in inspect(connection).get_columns("papers")}
+            folder_columns = {
+                item["name"] for item in inspect(connection).get_columns("paper_folders")
+            }
+            assert "source" not in paper_columns
+            assert "source_id" not in paper_columns
+            assert "parent_id" not in folder_columns
+            assert connection.execute(text("SELECT COUNT(*) FROM papers")).scalar_one() == 0
+    finally:
+        engine.dispose()
+
+
+def test_weekly_digest_migration_downgrades_cleanly(tmp_path, monkeypatch):
+    database_path = tmp_path / "digest-roundtrip.sqlite"
+    engine = create_engine(f"sqlite:///{database_path}")
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{database_path}")
+    try:
+        _upgrade(database_path)
+        assert inspect(engine).has_table("weekly_digests")
+        _downgrade(database_path, "0003_source_metadata")
+        assert not inspect(engine).has_table("weekly_digests")
+        _upgrade(database_path)
+        assert inspect(engine).has_table("weekly_digests")
+    finally:
+        engine.dispose()
+
+
+def test_login_attempt_migration_downgrades_cleanly(tmp_path, monkeypatch):
+    database_path = tmp_path / "login-rate-limit-roundtrip.sqlite"
+    engine = create_engine(f"sqlite:///{database_path}")
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{database_path}")
+    try:
+        _upgrade(database_path)
+        assert inspect(engine).has_table("login_attempt_buckets")
+        _downgrade(database_path, "0004_weekly_digests")
+        assert not inspect(engine).has_table("login_attempt_buckets")
+        _upgrade(database_path)
+        assert inspect(engine).has_table("login_attempt_buckets")
     finally:
         engine.dispose()

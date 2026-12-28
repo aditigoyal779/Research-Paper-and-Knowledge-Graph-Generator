@@ -1,13 +1,16 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { useAuth } from "./auth-provider";
 import "./dashboard.css";
 
 type Paper = {
-  id: number; title: string; filename: string; page_count: number;
+  id: number; title: string; filename: string | null; page_count: number;
   status: string; created_at: string; is_read: boolean; is_saved: boolean;
   feedback: "positive" | "negative" | null; folder_ids: number[];
+  source: string; source_id: string | null; publication_year: number | null;
+  cited_by_count: number; authors: string[]; topics: string[];
 };
 
 type PrivateNote = {
@@ -41,7 +44,12 @@ type RetrievalResult = {
 
 type ResearchAnswer = {
   query: string; subqueries: string[]; answer_method: string;
-  answer: string; citations: Citation[]; evidence: RetrievalResult[];
+  answer: string; citations: Citation[];
+  references: (Citation & {
+    number: number; doi: string | null; publication_year: number | null;
+    source: string; landing_url: string | null;
+  })[];
+  evidence: RetrievalResult[];
 };
 
 type AnalyticsOverview = {
@@ -111,10 +119,22 @@ function ActivityChart({ points }: { points: AnalyticsOverview["upload_trend"] }
 }
 
 export default function Home() {
-  const { accessToken, user, apiRequest, signIn, signOut } = useAuth();
+  const {
+    accessToken,
+    user,
+    isInitializing,
+    sessionError,
+    theme,
+    toggleTheme,
+    apiRequest,
+    signIn,
+    signOut,
+  } = useAuth();
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [tenantSlug, setTenantSlug] = useState("");
+  const [workspaceName, setWorkspaceName] = useState("");
+  const [authMode, setAuthMode] = useState<"signIn" | "register">("signIn");
   const [loginBusy, setLoginBusy] = useState(false);
   const [papers, setPapers] = useState<Paper[]>([]);
   const [notesByPaper, setNotesByPaper] = useState<Record<number, PrivateNote[]>>({});
@@ -147,11 +167,10 @@ export default function Home() {
   const [graphOpen, setGraphOpen] = useState(false);
   const [graphQuery, setGraphQuery] = useState("");
   const [graphZoom, setGraphZoom] = useState(1);
-  const [theme, setTheme] = useState<"light" | "dark">("light");
   const [activeSection, setActiveSection] = useState("overview");
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  async function refresh() {
+  const refresh = useCallback(async () => {
     setLoading(true);
     try {
       const response = await apiRequest("/papers");
@@ -161,9 +180,9 @@ export default function Home() {
     } catch {
       setMessage("Cannot reach the API. Start the FastAPI backend on port 8000.");
     } finally { setLoading(false); }
-  }
+  }, [apiRequest]);
 
-  async function refreshAnalytics(days = analyticsDays) {
+  const refreshAnalytics = useCallback(async (days = analyticsDays) => {
     try {
       const [overviewResponse, gapsResponse] = await Promise.all([
         apiRequest(`/analytics/overview?days=${days}`),
@@ -177,7 +196,7 @@ export default function Home() {
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Analytics could not be loaded.");
     }
-  }
+  }, [analyticsDays, apiRequest]);
 
   async function updatePaperState(paper: Paper, field: "is_read" | "is_saved") {
     const response = await apiRequest(`/library/papers/${paper.id}/state`, {
@@ -239,22 +258,12 @@ export default function Home() {
   }
 
   useEffect(() => {
-    if (!accessToken) {
-      setLoading(false);
-      return;
-    }
-    void refresh();
-    void refreshAnalytics();
-  }, [accessToken]);
-
-  useEffect(() => {
-    const savedTheme = window.localStorage.getItem("researchgraph-theme");
-    if (savedTheme === "dark" || savedTheme === "light") setTheme(savedTheme);
-  }, []);
-
-  useEffect(() => {
-    window.localStorage.setItem("researchgraph-theme", theme);
-  }, [theme]);
+    if (!accessToken) return;
+    void Promise.resolve().then(async () => {
+      await refresh();
+      await refreshAnalytics();
+    });
+  }, [accessToken, refresh, refreshAnalytics]);
 
   useEffect(() => {
     if (!graphOpen) return;
@@ -276,16 +285,34 @@ export default function Home() {
     return () => window.removeEventListener("keydown", focusSearch);
   }, []);
 
-  async function login(event: React.FormEvent<HTMLFormElement>) {
+  async function submitAuth(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setLoginBusy(true);
     setMessage("");
     try {
-      await signIn(loginEmail, loginPassword, tenantSlug);
+      if (authMode === "register") {
+        const response = await apiRequest("/auth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: loginEmail,
+            password: loginPassword,
+            workspace_name: workspaceName,
+          }),
+        });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.detail || "Account creation failed.");
+        await signIn(loginEmail, loginPassword);
+      } else {
+        await signIn(loginEmail, loginPassword, tenantSlug);
+      }
       setLoginPassword("");
+      setWorkspaceName("");
       setMessage("");
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Sign-in failed.");
+      setMessage(error instanceof Error
+        ? error.message
+        : authMode === "register" ? "Account creation failed." : "Sign-in failed.");
     } finally {
       setLoginBusy(false);
     }
@@ -457,12 +484,16 @@ export default function Home() {
     }
   }
 
-  const now = Date.now();
-  const currentDate = new Intl.DateTimeFormat(undefined, {
+  const [now, setNow] = useState(0);
+  useEffect(() => {
+    const timeout = window.setTimeout(() => setNow(Date.now()), 0);
+    return () => window.clearTimeout(timeout);
+  }, []);
+  const currentDate = now ? new Intl.DateTimeFormat(undefined, {
     weekday: "long",
     month: "long",
     day: "numeric",
-  }).format(new Date(now));
+  }).format(new Date(now)) : "";
   const newThisWeek = papers.filter(paper => {
     const age = now - new Date(paper.created_at).getTime();
     return age >= 0 && age < 7 * 24 * 60 * 60 * 1000;
@@ -470,7 +501,7 @@ export default function Home() {
   const filteredPapers = papers.filter(paper => {
     if (feedView === "week" && !newThisWeek.some(recent => recent.id === paper.id)) return false;
     const query = paperQuery.trim().toLowerCase();
-    return !query || `${paper.title} ${paper.filename}`.toLowerCase().includes(query);
+    return !query || `${paper.title} ${paper.filename || ""}`.toLowerCase().includes(query);
   });
   const filteredTopics = (analytics?.topics || []).filter(topic =>
     topicCategory === "All" || topic.category === topicCategory
@@ -511,19 +542,38 @@ export default function Home() {
   const activeInsight = activePaperInsight === null ? null : analysisByPaper[activePaperInsight];
   const activeInsightPaper = papers.find(paper => paper.id === activePaperInsight);
 
+  if (!accessToken && isInitializing) {
+    return (
+      <main className={`auth-shell auth-shell-new ${theme === "dark" ? "theme-dark" : ""}`}>
+        <div className="auth-card" role="status">Restoring your session…</div>
+      </main>
+    );
+  }
+
   if (!accessToken) {
     return (
-      <main className="auth-shell auth-shell-new">
-        <form className="auth-card" onSubmit={login}>
+      <main className={`auth-shell auth-shell-new ${theme === "dark" ? "theme-dark" : ""}`}>
+        <form className="auth-card" onSubmit={submitAuth}>
           <div className="brand"><span className="brand-mark">R</span><div><b>ResearchGraph</b><small>RESEARCH INTELLIGENCE</small></div></div>
+          <button type="button" className="auth-theme-toggle" onClick={toggleTheme} aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}>
+            {theme === "light" ? "☾ Dark mode" : "☀ Light mode"}
+          </button>
           <p className="eyebrow">SECURE WORKSPACE</p>
-          <h1>Your literature, connected.</h1>
-          <p className="auth-description">Sign in to explore your papers, evidence, and research connections.</p>
-          {message && <div className="notice">{message}</div>}
+          <h1>{authMode === "register" ? "Create your research workspace." : "Your literature, connected."}</h1>
+          <p className="auth-description">{authMode === "register" ? "Create a private workspace and start organizing your research." : "Sign in to explore your papers, evidence, and research connections."}</p>
+          {sessionError && <div className="notice">{sessionError}</div>}
+          {message && <div className="notice" role="alert">{message}</div>}
+          {authMode === "register" && <label>Workspace name<input autoComplete="organization" value={workspaceName} onChange={event => setWorkspaceName(event.target.value)} maxLength={200} required /></label>}
           <label>Email address<input type="email" autoComplete="username" value={loginEmail} onChange={event => setLoginEmail(event.target.value)} required /></label>
-          <label>Password<input type="password" autoComplete="current-password" minLength={12} value={loginPassword} onChange={event => setLoginPassword(event.target.value)} required /></label>
-          <label>Workspace slug <span>(only needed for accounts in multiple workspaces)</span><input value={tenantSlug} onChange={event => setTenantSlug(event.target.value)} maxLength={80} /></label>
-          <button type="submit" disabled={loginBusy}>{loginBusy ? "Signing in…" : "Sign in"}</button>
+          <label>Password<input type="password" autoComplete={authMode === "register" ? "new-password" : "current-password"} minLength={12} value={loginPassword} onChange={event => setLoginPassword(event.target.value)} required /></label>
+          {authMode === "signIn" && <label>Workspace slug <span>(only needed for accounts in multiple workspaces)</span><input value={tenantSlug} onChange={event => setTenantSlug(event.target.value)} maxLength={80} /></label>}
+          <button type="submit" disabled={loginBusy}>{loginBusy ? authMode === "register" ? "Creating account…" : "Signing in…" : authMode === "register" ? "Create account" : "Sign in"}</button>
+          <p className="auth-mode-toggle">
+            {authMode === "register" ? "Already have an account?" : "New to ResearchGraph?"}{" "}
+            <button type="button" onClick={() => { setAuthMode(current => current === "signIn" ? "register" : "signIn"); setMessage(""); }}>
+              {authMode === "register" ? "Sign in" : "Create account"}
+            </button>
+          </p>
         </form>
       </main>
     );
@@ -538,13 +588,15 @@ export default function Home() {
         <div className="workspace-label nav-label">DISCOVER</div>
         <nav className="workspace-nav" aria-label="Main navigation">
           <a className={`nav-link ${activeSection === "overview" ? "selected" : ""}`} href="#overview" onClick={() => setActiveSection("overview")}><span>◫</span>Overview</a>
-          <a className="nav-link" href="/papers"><span>▤</span>My papers</a>
-          <a className="nav-link" href="/graph"><span>⌘</span>Knowledge graph</a>
-          <a className="nav-link" href="/assistant"><span>✳</span>Research assistant</a>
-          <a className="nav-link" href="/analytics"><span>◷</span>Analytics</a>
-          <a className="nav-link" href="/folders"><span>▧</span>Collections</a>
-          <a className="nav-link" href="/researchers"><span>◎</span>Researchers</a>
-          <a className="nav-link" href="/compare"><span>⇄</span>Compare papers</a>
+          <Link className="nav-link" href="/papers"><span>▤</span>My papers</Link>
+          <Link className="nav-link" href="/discovery"><span>✦</span>Discover papers</Link>
+          <Link className="nav-link" href="/graph"><span>⌘</span>Knowledge graph</Link>
+          <Link className="nav-link" href="/assistant"><span>✳</span>Research assistant</Link>
+          <Link className="nav-link" href="/analytics"><span>◷</span>Analytics</Link>
+          <Link className="nav-link" href="/folders"><span>▧</span>Collections</Link>
+          <Link className="nav-link" href="/researchers"><span>◎</span>Researchers</Link>
+          <Link className="nav-link" href="/compare"><span>⇄</span>Compare papers</Link>
+          <Link className="nav-link" href="/account"><span>⚙</span>Account security</Link>
         </nav>
         <div className="sidebar-bottom">
           <div className="storage-card"><span className="storage-icon">✦</span><b>Your library is growing</b><p>{papers.length} paper{papers.length === 1 ? "" : "s"} · evidence stays in your workspace.</p></div>
@@ -558,7 +610,8 @@ export default function Home() {
           <span>⌕</span><input ref={searchInputRef} aria-label="Search papers" placeholder="Search your papers..." value={paperQuery} onChange={event => setPaperQuery(event.target.value)} /><kbd>Ctrl K</kbd>
           </form>
           <div className="topbar-actions">
-            <button className="icon-button" onClick={() => setTheme(current => current === "light" ? "dark" : "light")} aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`} title="Toggle theme">{theme === "light" ? "☾" : "☀"}</button>
+            <button className="icon-button" onClick={toggleTheme} aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`} title="Toggle theme">{theme === "light" ? "☾" : "☀"}</button>
+            <button className="icon-button mobile-signout" type="button" onClick={() => void logout()} aria-label="Sign out" title="Sign out">↗</button>
             <span className="topbar-divider" />
             <div className="topbar-user"><span className="account-avatar">{user?.email.slice(0, 1).toUpperCase() || "R"}</span><span><b>{user?.email.split("@")[0]}</b><small>{user?.tenant_name}</small></span></div>
           </div>
@@ -607,14 +660,14 @@ export default function Home() {
                     filteredPapers.slice(0, 8).map(paper => (
                       <article className="feed-paper" key={paper.id}>
                         <label className="compare-check" title="Select for comparison"><input type="checkbox" aria-label={`Compare ${paper.title}`} checked={selectedCompareIds.includes(paper.id)} onChange={() => toggleComparison(paper.id)} /><span /></label>
-                        <span className="paper-cover">PDF</span>
+                        <span className="paper-cover">{paper.status === "metadata_only" ? "SRC" : "PDF"}</span>
                         <div className="feed-paper-content">
                           <div className="paper-meta"><span className="paper-status"><i />{paper.status}</span><span>{new Date(paper.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</span><span>{paper.page_count} pages</span></div>
                           <button className="paper-title" onClick={() => void loadPaperAnalysis(paper)}>{paper.title}</button>
-                          <p className="paper-filename">{paper.filename}</p>
+                          <p className="paper-filename">{paper.filename || `${paper.source} metadata · no local PDF`}{paper.publication_year ? ` · ${paper.publication_year}` : ""}{paper.cited_by_count ? ` · ${paper.cited_by_count.toLocaleString()} citations` : ""}</p>
                           <div className="paper-actions">
-                            <button className="action-primary" onClick={() => void loadPaperAnalysis(paper)} disabled={analysisLoading === paper.id}>{analysisLoading === paper.id ? "Reading…" : activePaperInsight === paper.id ? "Summary open" : "View summary"}</button>
-                            <button className="action-secondary" onClick={() => indexPaper(paper)} disabled={indexingPaper !== null}>{indexingPaper === paper.id ? "Indexing…" : "Index for search"}</button>
+                            {paper.status === "metadata_only" ? <Link className="action-primary" href={`/papers/${paper.id}`}>View source record</Link> : <button className="action-primary" onClick={() => void loadPaperAnalysis(paper)} disabled={analysisLoading === paper.id}>{analysisLoading === paper.id ? "Reading…" : activePaperInsight === paper.id ? "Summary open" : "View summary"}</button>}
+                            <button className="action-secondary" onClick={() => indexPaper(paper)} disabled={indexingPaper !== null || paper.status === "metadata_only"}>{paper.status === "metadata_only" ? "PDF required to index" : indexingPaper === paper.id ? "Indexing…" : "Index for search"}</button>
                             <button className="action-secondary" onClick={() => void updatePaperState(paper, "is_saved").catch(error => setMessage(error instanceof Error ? error.message : "Could not save paper."))}>{paper.is_saved ? "Saved" : "Save"}</button>
                             <button className="action-secondary" onClick={() => void updatePaperState(paper, "is_read").catch(error => setMessage(error instanceof Error ? error.message : "Could not update read state."))}>{paper.is_read ? "Read" : "Mark read"}</button>
                             <button className="action-secondary" aria-pressed={paper.feedback === "positive"} onClick={() => void sendPaperFeedback(paper, "positive").catch(error => setMessage(error instanceof Error ? error.message : "Feedback could not be saved."))}>Useful</button>
@@ -691,7 +744,7 @@ export default function Home() {
                 <form className="research-prompt" onSubmit={submitResearchQuery}><textarea value={question} onChange={event => setQuestion(event.target.value)} minLength={3} maxLength={2000} placeholder={assistantMode === "answer" ? "e.g. Which datasets are used to evaluate graph retrieval?" : "Search methods, datasets, findings, or limitations…"} aria-label="Research question" required /><div className="prompt-footer"><span>{question.length}/2000</span><button type="submit" disabled={assistantBusy}>{assistantBusy ? "Searching…" : assistantMode === "answer" ? "Ask research assistant →" : "Find passages →"}</button></div></form>
                 {!researchAnswer && searchResults.length === 0 && !assistantBusy && <p className="assistant-hint">Index one or more papers from your library before asking a question.</p>}
                 {assistantBusy && <p className="assistant-hint">Searching indexed passages and checking their source references…</p>}
-                {researchAnswer && <div className="answer-result"><div className="answer-result-heading"><span className="answer-mark">✳</span><div><b>Evidence-based response</b><small>{researchAnswer.citations.length} source passages · {researchAnswer.answer_method.replaceAll("_", " ")}</small></div></div><p className="answer-text">{researchAnswer.answer}</p><div className="reference-list">{researchAnswer.citations.map((citation, index) => <article className="reference-card" key={citation.chunk_id}><div className="reference-title"><span>REFERENCE {index + 1}</span><small>Page {citation.page}</small></div><b>{citation.paper_title}</b><blockquote>{citation.quote}</blockquote><button onClick={() => { const paper = papers.find(item => item.id === citation.paper_id); if (paper) void loadPaperAnalysis(paper); }}>Open paper evidence ↗</button></article>)}</div></div>}
+                {researchAnswer && <div className="answer-result"><div className="answer-result-heading"><span className="answer-mark">✳</span><div><b>Evidence-based response</b><small>{researchAnswer.references.length} source passages · {researchAnswer.answer_method.replaceAll("_", " ")}</small></div></div><p className="answer-text">{researchAnswer.answer}</p><div className="reference-list">{researchAnswer.references.map(reference => <article className="reference-card" key={reference.chunk_id}><div className="reference-title"><span>REFERENCE [{reference.number}]</span><small>Page {reference.page}</small></div><b>{reference.paper_title}</b><blockquote>{reference.quote}</blockquote>{reference.doi && <small>DOI: {reference.doi}</small>}<button onClick={() => { const paper = papers.find(item => item.id === reference.paper_id); if (paper) void loadPaperAnalysis(paper); }}>Open paper evidence ↗</button></article>)}</div></div>}
                 {searchResults.length > 0 && <div className="reference-list">{searchResults.map((result, index) => <article className="reference-card" key={result.chunk_id}><div className="reference-title"><span>PASSAGE {index + 1}</span><small>Page {result.page} · score {result.score.toFixed(3)}</small></div><b>{result.paper_title}</b><blockquote>{result.text}</blockquote><button onClick={() => { const paper = papers.find(item => item.id === result.paper_id); if (paper) void loadPaperAnalysis(paper); }}>Open paper evidence ↗</button></article>)}</div>}
               </div>
               <aside className="assistant-side-panel"><span className="eyebrow">TRY A QUESTION</span><h3>Start with a focused comparison</h3><p>Ask what your papers say about methods, data, outcomes, or limitations.</p>{["Which methods are used most often?", "What limitations do authors report?", "Which datasets are used for evaluation?"].map(prompt => <button className="suggestion-chip" key={prompt} onClick={() => { setQuestion(prompt); setAssistantMode("answer"); }}>{prompt}<span>↗</span></button>)}<div className="assistant-side-note"><span>ⓘ</span><p>This assistant is extractive. Review the cited passages in their original paper context.</p></div></aside>

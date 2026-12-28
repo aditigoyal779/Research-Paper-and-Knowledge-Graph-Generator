@@ -21,16 +21,36 @@ class Settings(BaseSettings):
     NEO4J_PASSWORD: str = ""
     UPLOAD_DIR: str = "../data/raw"
     MAX_UPLOAD_MB: int = Field(default=30, ge=1, le=250)
+    MAX_PDF_PAGES: int = Field(default=1000, ge=1, le=10000)
+    MAX_EXTRACTED_TEXT_CHARS: int = Field(default=5_000_000, ge=10000, le=20000000)
+    PDF_OCR_ENABLED: bool = True
+    PDF_OCR_LANGUAGE: str = Field(default="eng", pattern=r"^[A-Za-z0-9_+.-]+$")
+    PDF_OCR_DPI: int = Field(default=300, ge=72, le=600)
+    MAX_OCR_PAGES: int = Field(default=100, ge=1, le=1000)
+    TESSDATA_PATH: str = ""
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
     AUTH_SECRET_KEY: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
     AUTH_TOKEN_ISSUER: str = "researchgraph-ai"
     AUTH_ACCESS_TOKEN_MINUTES: int = Field(default=20, gt=0, le=1440)
     AUTH_REFRESH_TOKEN_DAYS: int = Field(default=30, gt=0, le=365)
+    AUTH_COOKIE_SAMESITE: str = Field(default="strict", pattern="^(strict|lax|none)$")
     AUTH_MIN_PASSWORD_LENGTH: int = Field(default=12, ge=12, le=128)
     AUTO_MIGRATE: bool = True
     LOG_LEVEL: str = "INFO"
     METRICS_ENABLED: bool = True
     MAX_ANALYTICS_PAPERS: int = Field(default=500, gt=0, le=10000)
+    OPENALEX_API_KEY: str = ""
+    OPENALEX_MAILTO: str = ""
+    ANTHROPIC_API_KEY: str = ""
+    ANTHROPIC_MODEL: str = "claude-sonnet-latest"
+    ANTHROPIC_MAX_TOKENS: int = Field(default=1200, ge=128, le=4096)
+    DIGEST_POLL_INTERVAL_SECONDS: int = Field(default=300, ge=30, le=3600)
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = Field(default=587, ge=1, le=65535)
+    SMTP_USERNAME: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM_EMAIL: str = ""
+    SMTP_USE_STARTTLS: bool = True
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -48,6 +68,13 @@ class Settings(BaseSettings):
     @property
     def cors_origins(self) -> list[str]:
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+
+    @property
+    def auth_cookie_secure(self) -> bool:
+        return (
+            self.APP_ENV.strip().lower() == "production"
+            or self.AUTH_COOKIE_SAMESITE == "none"
+        )
 
     @property
     def upload_path(self) -> Path:

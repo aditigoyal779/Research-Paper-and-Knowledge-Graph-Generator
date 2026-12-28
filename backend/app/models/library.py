@@ -69,6 +69,11 @@ class PaperFolder(Base):
     )
     name: Mapped[str] = mapped_column(String(80), nullable=False)
     color: Mapped[str] = mapped_column(String(24), nullable=False, default="violet")
+    parent_id: Mapped[int | None] = mapped_column(
+        ForeignKey("paper_folders.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -76,6 +81,14 @@ class PaperFolder(Base):
     )
     items: Mapped[list["PaperFolderItem"]] = relationship(
         back_populates="folder",
+        cascade="all, delete-orphan",
+    )
+    parent: Mapped["PaperFolder | None"] = relationship(
+        back_populates="children",
+        remote_side="PaperFolder.id",
+    )
+    children: Mapped[list["PaperFolder"]] = relationship(
+        back_populates="parent",
         cascade="all, delete-orphan",
     )
 

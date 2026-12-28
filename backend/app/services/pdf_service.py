@@ -1,7 +1,12 @@
 import hashlib
+import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+
 import pymupdf
 from fastapi import HTTPException, UploadFile
+from starlette.concurrency import run_in_threadpool
+
 from app.core.config import settings
 
 PDF_MAGIC = b"%PDF-"
@@ -117,6 +122,23 @@ def _extract_page_text(page) -> str:
 
     return "\n".join(result)
 
+
+def _extract_ocr_page_text(page: pymupdf.Page) -> str:
+    try:
+        text_page = page.get_textpage_ocr(
+            language=settings.PDF_OCR_LANGUAGE,
+            dpi=settings.PDF_OCR_DPI,
+            full=True,
+            tessdata=settings.TESSDATA_PATH or None,
+        )
+        return page.get_text("text", textpage=text_page).strip()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="PDF OCR is unavailable. Install Tesseract and its language data.",
+        ) from exc
+
+
 async def store_and_extract_pdf(upload: UploadFile) -> dict:
     filename = Path(upload.filename or "paper.pdf").name
     if not filename.lower().endswith(".pdf"):
@@ -139,34 +161,109 @@ async def store_and_extract_pdf(upload: UploadFile) -> dict:
         raise HTTPException(status_code=415, detail="The uploaded file is not a valid PDF.")
 
     digest = hashlib.sha256(content).hexdigest()
-    destination = settings.upload_path / f"{digest}.pdf"
-    if not destination.exists():
-        destination.write_bytes(content)
+    return await run_in_threadpool(
+        _extract_and_store_pdf,
+        filename[:255],
+        content,
+        digest,
+    )
 
+
+def _extract_and_store_pdf(filename: str, content: bytes, digest: str) -> dict:
     try:
-        document = pymupdf.open(stream=content, filetype="pdf")
-        page_text = [_extract_page_text(page) for page in document]
-        page_count = len(document)
-        metadata = document.metadata or {}
-        title = (metadata.get("title") or "").strip()
+        with pymupdf.open(stream=content, filetype="pdf") as document:
+            if document.needs_pass:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Password-protected PDFs are not supported.",
+                )
+            page_count = document.page_count
+            if page_count > settings.MAX_PDF_PAGES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"PDF exceeds the {settings.MAX_PDF_PAGES}-page limit.",
+                )
+
+            page_text = []
+            extracted_characters = 0
+            ocr_page_count = 0
+            for page in document:
+                extracted = _extract_page_text(page)
+                if not extracted and page.get_images(full=True):
+                    if not settings.PDF_OCR_ENABLED:
+                        raise HTTPException(
+                            status_code=422,
+                            detail="Scanned PDF pages require OCR; enable PDF_OCR_ENABLED.",
+                        )
+                    if ocr_page_count >= settings.MAX_OCR_PAGES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"PDF exceeds the {settings.MAX_OCR_PAGES}-page OCR limit.",
+                        )
+                    ocr_page_count += 1
+                    extracted = _extract_ocr_page_text(page)
+                extracted_characters += len(extracted)
+                if extracted_characters > settings.MAX_EXTRACTED_TEXT_CHARS:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "PDF text exceeds the "
+                            f"{settings.MAX_EXTRACTED_TEXT_CHARS}-character limit."
+                        ),
+                    )
+                page_text.append(extracted)
+            metadata = document.metadata or {}
+            metadata_title = metadata.get("title")
+            title = metadata_title.strip() if isinstance(metadata_title, str) else ""
+
         text = "\n\n".join(
             f"[PAGE {index + 1}]\n{page.strip()}"
             for index, page in enumerate(page_text) if page.strip()
         )
-        document.close()
-    except Exception as exc:
-        destination.unlink(missing_ok=True)
+    except HTTPException:
+        raise
+    except (pymupdf.FileDataError, pymupdf.EmptyFileError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="PDF could not be parsed.") from exc
 
     if not text.strip():
         raise HTTPException(status_code=422, detail="No extractable text found. Scanned PDFs need OCR support.")
+    if len(text) > settings.MAX_EXTRACTED_TEXT_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "PDF text exceeds the "
+                f"{settings.MAX_EXTRACTED_TEXT_CHARS}-character limit."
+            ),
+        )
 
     if not title or title.lower() in {"untitled", "untitled document"}:
         title = next((line.strip() for line in text.splitlines() if len(line.strip()) > 12), filename)
 
+    try:
+        destination = settings.upload_path / f"{digest}.pdf"
+        temporary_path = None
+        try:
+            with NamedTemporaryFile(
+                mode="wb",
+                dir=destination.parent,
+                prefix=f".{digest}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = Path(temporary_file.name)
+                temporary_file.write(content)
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+            os.replace(temporary_path, destination)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail="PDF could not be stored.") from exc
+
     return {
         "title": title[:500],
-        "filename": filename[:255],
+        "filename": filename,
         "sha256": digest,
         "storage_path": str(destination),
         "page_count": page_count,

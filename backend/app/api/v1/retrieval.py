@@ -16,6 +16,7 @@ from app.schemas.retrieval import (
     SearchResponse,
 )
 from app.services.retrieval_service import (
+    AnswerProviderError,
     InvalidIndexSource,
     InvalidRetrievalRequest,
     NoIndexedPapersError,
@@ -118,6 +119,8 @@ def search_endpoint(
         raise _translate_retrieval_error(exc) from exc
     except InvalidRetrievalRequest as exc:
         raise _translate_retrieval_error(exc) from exc
+    except AnswerProviderError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except ValueError as exc:
         if "NEO4J_PASSWORD" in str(exc):
             raise _neo4j_unavailable() from None

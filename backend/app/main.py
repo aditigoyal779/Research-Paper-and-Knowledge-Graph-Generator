@@ -14,6 +14,7 @@ from app.api.v1.retrieval import router as retrieval_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.analytics import router as analytics_router
 from app.api.v1.library import router as library_router
+from app.api.v1.sources import router as sources_router
 from app.db.migrations import migrate_database
 from app.core.observability import HTTP_REQUESTS, HTTP_REQUEST_DURATION
 
@@ -73,6 +74,7 @@ app.include_router(retrieval_router, prefix=settings.API_V1_PREFIX)
 app.include_router(auth_router, prefix=settings.API_V1_PREFIX)
 app.include_router(analytics_router, prefix=settings.API_V1_PREFIX)
 app.include_router(library_router, prefix=settings.API_V1_PREFIX)
+app.include_router(sources_router, prefix=settings.API_V1_PREFIX)
 
 if settings.METRICS_ENABLED:
     from prometheus_client import make_asgi_app

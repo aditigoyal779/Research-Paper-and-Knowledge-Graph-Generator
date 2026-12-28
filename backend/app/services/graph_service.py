@@ -1,6 +1,7 @@
 import re
 import unicodedata
 from functools import lru_cache
+from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
@@ -33,8 +34,8 @@ def normalize_evidence(evidence: dict | None) -> dict | None:
 
 
 def extract_authors(extracted_text: str, paper_title: str) -> list[str]:
-    authors, _ = _extract_author_candidates(extracted_text, paper_title)
-    return authors
+    authors, _ = extract_author_evidence(extracted_text, paper_title)
+    return [item["name"] for item in authors]
 
 
 @lru_cache(maxsize=1)
@@ -314,7 +315,7 @@ class KnowledgeGraphBuilder:
 
     def build(self) -> dict:
         candidate_node_ids = _previous_paper_graph_node_ids(self.db, self.paper.id)
-        author_names, author_method = _extract_author_candidates(
+        author_evidence, author_method = extract_author_evidence(
             self.paper.extracted_text,
             self.paper.title,
         )
@@ -333,19 +334,13 @@ class KnowledgeGraphBuilder:
             identity=f"paper-{self.paper.id}",
         )
 
-        for author_name in author_names:
-            author = self.get_or_create_node("Author", author_name)
+        for item in author_evidence:
+            author = self.get_or_create_node("Author", item["name"])
             self.connect(
                 author,
                 "AUTHORS",
                 paper_node,
-                {
-                    "page": 1,
-                    "text": _author_source_passage(
-                        self.paper.extracted_text,
-                        author_name,
-                    ),
-                },
+                item,
             )
 
         findings = self.analysis["research_findings"]
@@ -428,9 +423,10 @@ def serialize_paper_graph(
     paper_id: int,
     tenant_id: int | None = None,
 ) -> dict:
-    paper = db.get(Paper, paper_id)
-    if tenant_id is None and paper is not None:
-        tenant_id = paper.tenant_id
+    if tenant_id is None:
+        paper = db.get(Paper, paper_id)
+        if paper is not None:
+            tenant_id = paper.tenant_id
     evidence_statement = select(GraphEvidence).where(GraphEvidence.paper_id == paper_id)
     if tenant_id is not None:
         evidence_statement = evidence_statement.join(
@@ -476,43 +472,53 @@ def serialize_paper_graph(
             node_ids.add(edge.source_id)
             node_ids.add(edge.target_id)
 
-    for edge_id in edge_ids:
-        edge = db.get(GraphEdge, edge_id)
-        if edge:
-            node_ids.add(edge.source_id)
-            node_ids.add(edge.target_id)
+    edge_rows = db.scalars(
+        select(GraphEdge)
+        .where(GraphEdge.id.in_(edge_ids))
+        .order_by(GraphEdge.id)
+    ).all() if edge_ids else []
+    for edge in edge_rows:
+        node_ids.update((edge.source_id, edge.target_id))
 
-    nodes = []
-    for node_id in sorted(node_ids):
-        node = db.get(GraphNode, node_id)
-        if node:
-            aliases = db.scalars(
-                select(GraphAlias).where(
-                    GraphAlias.node_id == node.id,
-                    *([GraphAlias.tenant_id == tenant_id] if tenant_id is not None else []),
-                )
-            ).all()
-            nodes.append({
-                "id": node.id,
-                "type": node.entity_type,
-                "name": node.canonical_name,
-                "normalized_name": node.normalized_name,
-                "properties": node.properties,
-                "aliases": [alias.alias for alias in aliases],
-                "evidence": evidence_by_node.get(node.id, []),
-            })
+    node_statement = select(GraphNode).where(GraphNode.id.in_(node_ids))
+    if tenant_id is not None:
+        node_statement = node_statement.where(GraphNode.tenant_id == tenant_id)
+    node_rows = db.scalars(node_statement.order_by(GraphNode.id)).all() if node_ids else []
+    nodes_by_id = {node.id: node for node in node_rows}
 
-    edges = []
-    for edge_id in sorted(edge_ids):
-        edge = db.get(GraphEdge, edge_id)
-        if edge:
-            edges.append({
-                "id": edge.id,
-                "source": edge.source_id,
-                "target": edge.target_id,
-                "type": edge.relation_type,
-                "evidence": evidence_by_edge.get(edge.id, []),
-            })
+    alias_statement = select(GraphAlias).where(
+        GraphAlias.node_id.in_(nodes_by_id.keys())
+    )
+    if tenant_id is not None:
+        alias_statement = alias_statement.where(GraphAlias.tenant_id == tenant_id)
+    aliases_by_node: dict[int, list[str]] = {}
+    if nodes_by_id:
+        for alias in db.scalars(alias_statement.order_by(GraphAlias.id)).all():
+            aliases_by_node.setdefault(alias.node_id, []).append(alias.alias)
+
+    nodes = [
+        {
+            "id": node.id,
+            "type": node.entity_type,
+            "name": node.canonical_name,
+            "normalized_name": node.normalized_name,
+            "properties": node.properties,
+            "aliases": aliases_by_node.get(node.id, []),
+            "evidence": evidence_by_node.get(node.id, []),
+        }
+        for node in node_rows
+    ]
+    edges = [
+        {
+            "id": edge.id,
+            "source": edge.source_id,
+            "target": edge.target_id,
+            "type": edge.relation_type,
+            "evidence": evidence_by_edge.get(edge.id, []),
+        }
+        for edge in edge_rows
+        if edge.source_id in nodes_by_id and edge.target_id in nodes_by_id
+    ]
 
     result = {
         "paper_id": paper_id,
@@ -540,6 +546,21 @@ def _author_source_passage(extracted_text: str, author_name: str) -> str:
     start = max(0, match.start() - 100)
     end = min(len(first_page), match.end() + 100)
     return " ".join(first_page[start:end].split())
+
+
+def extract_author_evidence(
+    extracted_text: str,
+    paper_title: str,
+) -> tuple[list[dict[str, Any]], str]:
+    names, method = _extract_author_candidates(extracted_text, paper_title)
+    return [
+        {
+            "name": name,
+            "page": 1,
+            "evidence": _author_source_passage(extracted_text, name),
+        }
+        for name in names
+    ], method
 
 
 def _find_paper_node(db: Session, paper_id: int) -> GraphNode | None:
@@ -718,7 +739,57 @@ def serialize_corpus_graph(
         "properties": node.properties,
         "aliases": aliases_by_node.get(node.id, []),
         "evidence": evidence_by_node.get(node.id, []),
+        "paper_count": len({
+            item["paper_id"] for item in evidence_by_node.get(node.id, [])
+        }),
     } for node in node_map.values() if node]
+    if tenant_id is not None:
+        metadata_rows = db.execute(
+            select(Paper.id, Paper.title, Paper.publication_year, Paper.topics)
+            .where(Paper.tenant_id == tenant_id)
+            .order_by(Paper.created_at.desc())
+            .limit(500)
+        ).all()
+        metadata_topics: dict[str, dict] = {}
+        existing_topics = {
+            node["name"].casefold()
+            for node in nodes
+            if node["type"] == "Topic"
+        }
+        for paper_id, title, year, paper_topics in metadata_rows:
+            for topic in paper_topics or []:
+                if not isinstance(topic, str) or not topic.strip():
+                    continue
+                normalized_topic = normalize_name(topic)
+                if not normalized_topic or normalized_topic in existing_topics:
+                    continue
+                item = metadata_topics.setdefault(
+                    normalized_topic,
+                    {"name": topic.strip(), "papers": {}},
+                )
+                item["papers"].setdefault(paper_id, (paper_id, title, year))
+        ranked_topics = sorted(
+            metadata_topics.values(),
+            key=lambda item: (-len(item["papers"]), item["name"].casefold()),
+        )[:50]
+        for index, topic in enumerate(ranked_topics, start=1):
+            nodes.append({
+                "id": -index,
+                "type": "Topic",
+                "name": topic["name"],
+                "normalized_name": normalize_name(topic["name"]),
+                "properties": {"source": "paper metadata"},
+                "aliases": [],
+                "evidence": [
+                    {
+                        "page": None,
+                        "text": f"{title} ({year or 'year unavailable'})",
+                        "paper_id": paper_id,
+                    }
+                    for paper_id, title, year in list(topic["papers"].values())[:15]
+                ],
+                "paper_count": len(topic["papers"]),
+            })
     edges = [{
         "id": edge.id,
         "source": edge.source_id,
@@ -726,6 +797,61 @@ def serialize_corpus_graph(
         "type": edge.relation_type,
         "evidence": evidence_by_edge.get(edge.id, []),
     } for edge in edge_rows]
+    return {
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
+def serialize_citation_network(
+    db: Session,
+    tenant_id: int,
+    limit: int = 500,
+) -> dict:
+    papers = db.scalars(
+        select(Paper)
+        .where(
+            Paper.tenant_id == tenant_id,
+            Paper.source == "openalex",
+            Paper.source_id.is_not(None),
+        )
+        .order_by(Paper.cited_by_count.desc(), Paper.id)
+        .limit(min(limit, 500))
+    ).all()
+    paper_by_source_id = {
+        paper.source_id.upper(): paper
+        for paper in papers
+        if paper.source_id
+    }
+    nodes = [{
+        "id": f"paper-{paper.id}",
+        "paper_id": paper.id,
+        "title": paper.title,
+        "year": paper.publication_year,
+        "citation_count": paper.cited_by_count,
+        "url": paper.landing_url or f"https://openalex.org/{paper.source_id}",
+    } for paper in papers]
+    edges = []
+    for paper in papers:
+        for reference in paper.referenced_works or []:
+            if not isinstance(reference, str):
+                continue
+            referenced_id = reference.rstrip("/").rsplit("/", 1)[-1].upper()
+            target = paper_by_source_id.get(referenced_id)
+            if target is None or target.id == paper.id:
+                continue
+            edges.append({
+                "id": f"citation-{paper.id}-{target.id}",
+                "source": f"paper-{paper.id}",
+                "target": f"paper-{target.id}",
+                "type": "CITES",
+            })
+            if len(edges) >= 2000:
+                break
+        if len(edges) >= 2000:
+            break
     return {
         "node_count": len(nodes),
         "edge_count": len(edges),

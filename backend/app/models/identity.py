@@ -5,6 +5,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     UniqueConstraint,
@@ -99,3 +100,15 @@ class AuthSession(Base):
         default=lambda: datetime.now(timezone.utc),
     )
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LoginAttemptBucket(Base):
+    __tablename__ = "login_attempt_buckets"
+    __table_args__ = (
+        CheckConstraint("attempt_count > 0", name="ck_login_attempt_count_positive"),
+        Index("ix_login_attempt_buckets_window_started_at", "window_started_at"),
+    )
+
+    key_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    window_started_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False)

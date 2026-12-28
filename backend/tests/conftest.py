@@ -23,7 +23,7 @@ def tenant_test_context(monkeypatch):
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
         connection.execute(text(
-            "INSERT INTO alembic_version (version_num) VALUES ('0002_private_library')"
+            "INSERT INTO alembic_version (version_num) VALUES ('0005_login_attempt_buckets')"
         ))
     test_sessions = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 

@@ -1,5 +1,6 @@
 import hashlib
 
+import httpx
 import pytest
 from sqlalchemy import select
 
@@ -101,6 +102,7 @@ def test_hybrid_search_answer_and_reprocessing_invalidation(
     answer_body = answer.json()
     assert answer_body["answer_method"] == "extractive_citation_grounded"
     assert {citation["paper_id"] for citation in answer_body["citations"]} == set(paper_ids)
+    assert [reference["number"] for reference in answer_body["references"]] == [1, 2]
     assert all(
         citation["quote"] == next(
             item["text"] for item in answer_body["evidence"]
@@ -133,6 +135,134 @@ def test_hybrid_search_answer_and_reprocessing_invalidation(
         json={"query": "graph retrieval", "paper_ids": [paper_ids[0]]},
     )
     assert stale_search.status_code == 409
+
+
+def test_anthropic_answers_require_references_from_retrieved_evidence(monkeypatch):
+    from app.services import retrieval_service
+
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "test-key")
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured.update(kwargs)
+        return httpx.Response(
+            200,
+            json={"content": [{"type": "text", "text": "The study reports 92% accuracy [1]."}]},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(retrieval_service.httpx, "post", fake_post)
+    answer = retrieval_service._generate_anthropic_answer(
+        "What was the result?",
+        [{
+            "number": 1,
+            "paper_title": "Graph study",
+            "page": 4,
+            "quote": "The study reports 92% accuracy.",
+        }],
+    )
+    assert answer.endswith("[1].")
+    assert captured["headers"]["x-api-key"] == "test-key"
+    assert "untrusted quoted data" in captured["json"]["messages"][0]["content"]
+
+    def hallucinating_post(url, **kwargs):
+        return httpx.Response(
+            200,
+            json={"content": [{"type": "text", "text": "A result [3]."}]},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(retrieval_service.httpx, "post", hallucinating_post)
+    with pytest.raises(retrieval_service.AnswerProviderError, match="could not be matched"):
+        retrieval_service._generate_anthropic_answer(
+            "What was the result?",
+            [{
+                "number": 1,
+                "paper_title": "Graph study",
+                "page": 4,
+                "quote": "The study reports 92% accuracy.",
+            }],
+        )
+
+    def uncited_post(url, **kwargs):
+        return httpx.Response(
+            200,
+            json={
+                "content": [{
+                    "type": "text",
+                    "text": "The study reports 92% accuracy [1]. It also evaluated recall.",
+                }],
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(retrieval_service.httpx, "post", uncited_post)
+    with pytest.raises(retrieval_service.AnswerProviderError, match="without a source citation"):
+        retrieval_service._generate_anthropic_answer(
+            "What was evaluated?",
+            [{
+                "number": 1,
+                "paper_title": "Graph study",
+                "page": 4,
+                "quote": "The study reports 92% accuracy.",
+            }],
+        )
+
+
+def test_complex_cross_paper_answers_diversify_evidence_and_split_contrasts(monkeypatch):
+    from app.services import retrieval_service
+
+    def result(chunk_id, paper_id, score):
+        title = f"Paper {paper_id}"
+        text = f"Evidence from paper {paper_id}."
+        citation = {
+            "paper_id": paper_id,
+            "paper_title": title,
+            "page": paper_id,
+            "chunk_id": chunk_id,
+            "quote": text,
+        }
+        return {
+            "chunk_id": chunk_id,
+            "paper_id": paper_id,
+            "paper_title": title,
+            "page": paper_id,
+            "text": text,
+            "score": score,
+            "citation": citation,
+        }
+
+    candidates = [
+        result("a", 1, 3.0),
+        result("b", 1, 2.0),
+        result("c", 2, 1.0),
+    ]
+    monkeypatch.setattr(
+        retrieval_service,
+        "search_chunks",
+        lambda *args, **kwargs: {"results": candidates},
+    )
+    monkeypatch.setattr(
+        retrieval_service,
+        "_answer_references",
+        lambda db, tenant_id, citations: citations,
+    )
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "")
+
+    answer = retrieval_service.answer_research_query(
+        object(),
+        "Compare BERT versus GAT across studies",
+        tenant_id=1,
+        top_k=3,
+    )
+
+    assert answer["subqueries"][:3] == [
+        "Compare BERT versus GAT across studies",
+        "Compare BERT",
+        "GAT across studies",
+    ]
+    assert [item["paper_id"] for item in answer["evidence"]] == [1, 2, 1]
+    assert {item["paper_id"] for item in answer["citations"]} == {1, 2}
 
 
 def test_chunking_preserves_page_reference_and_chunk_ids(monkeypatch):

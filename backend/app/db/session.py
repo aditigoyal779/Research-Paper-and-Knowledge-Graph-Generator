@@ -22,4 +22,5 @@ def init_db() -> None:
     from app.models.graph import GraphNode, GraphEdge, GraphEvidence, GraphAlias, GraphSyncOutbox  # noqa: F401
     from app.models.retrieval import PaperChunk, PaperIndexState  # noqa: F401
     from app.models.library import FollowedResearcher, PaperFolder, PaperFolderItem, PaperNote, PaperUserState  # noqa: F401
+    from app.models.weekly_digest import WeeklyDigest  # noqa: F401
     Base.metadata.create_all(bind=engine)

@@ -55,12 +55,32 @@ def test_pdf_upload(tenant_test_context):
         assert response.json()["sha256"]
 
 
+def test_duplicate_pdf_upload_returns_existing_record(tenant_test_context):
+    client, _, _ = tenant_test_context
+    content = make_pdf()
+
+    with client:
+        first = client.post(
+            "/api/v1/papers/upload",
+            files={"file": ("first.pdf", io.BytesIO(content), "application/pdf")},
+        )
+        duplicate = client.post(
+            "/api/v1/papers/upload",
+            files={"file": ("renamed-copy.pdf", io.BytesIO(content), "application/pdf")},
+        )
+
+        assert first.status_code == 201
+        assert duplicate.status_code == 200
+        assert duplicate.json()["id"] == first.json()["id"]
+        assert len(client.get("/api/v1/papers").json()) == 1
+
+
 def test_scientific_analysis_endpoint(tenant_test_context):
     client, _, _ = tenant_test_context
     doc = fitz.open()
     page = doc.new_page()
     text = (
-        "This paper aims to evaluate graph retrieval for scientific literature. "
+        "Jane Smith, Alex Lee\nAbstract: This paper aims to evaluate graph retrieval for scientific literature. "
         "The main problem is that existing approaches limited by incomplete "
         "cross-document evidence. We propose a transformer-based method and "
         "analyze the performance on the SQuAD dataset using accuracy and F1-score. "
@@ -96,6 +116,18 @@ def test_scientific_analysis_endpoint(tenant_test_context):
         assert analysis["algorithms_and_methods"]
         assert analysis["datasets"]
         assert analysis["evaluation_metrics"]
+        assert {author["name"] for author in analysis["authors"]} == {
+            "Jane Smith",
+            "Alex Lee",
+        }
+        assert all(
+            author["page"] == 1 and author["evidence"]
+            for author in analysis["authors"]
+        )
+        assert analysis["author_extraction_method"] in {
+            "local_spacy_person_ner",
+            "regex_fallback",
+        }
         assert all("page" in item for item in analysis["research_findings"])
 
 

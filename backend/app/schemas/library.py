@@ -38,17 +38,20 @@ class PaperNoteRead(BaseModel):
 class PaperFolderCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     color: str = Field(default="violet", min_length=1, max_length=24)
+    parent_id: int | None = None
 
 
 class PaperFolderUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     color: str | None = Field(default=None, min_length=1, max_length=24)
+    parent_id: int | None = None
 
 
 class PaperFolderRead(BaseModel):
     id: int
     name: str
     color: str
+    parent_id: int | None
     paper_count: int
     paper_ids: list[int]
     created_at: datetime

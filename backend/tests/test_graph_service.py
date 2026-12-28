@@ -112,3 +112,66 @@ def test_shared_author_is_resolved_across_papers_with_per_paper_provenance():
     finally:
         Base.metadata.drop_all(engine)
         engine.dispose()
+
+
+def test_paper_graph_serialization_batches_node_edge_and_alias_reads():
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import StaticPool
+
+    from app.services.graph_service import serialize_paper_graph
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    text = (
+        "[PAGE 1]\nResearch on evidence-grounded retrieval\n"
+        "Jane Smith, Alex Lee\n"
+        "Abstract: We conduct experiments using a transformer on the MedNLI dataset. "
+        "We report accuracy and F1-score. We find that the method improves retrieval."
+    )
+    try:
+        with Session(engine) as db:
+            tenant = Tenant(name="Graph Serialization", slug="graph-serialization")
+            db.add(tenant)
+            db.flush()
+            paper = Paper(
+                tenant_id=tenant.id,
+                title="Evidence-grounded retrieval",
+                filename="retrieval.pdf",
+                sha256="f" * 64,
+                storage_path="retrieval.pdf",
+                page_count=1,
+                extracted_text=text,
+                status="processed",
+            )
+            db.add(paper)
+            db.flush()
+            paper_id = paper.id
+            tenant_id = tenant.id
+            graph = KnowledgeGraphBuilder(db, paper).build()
+            db.commit()
+            db.expunge_all()
+
+            statements = []
+
+            def capture_select(_connection, _cursor, statement, _parameters, _context, _many):
+                if statement.lstrip().upper().startswith("SELECT"):
+                    statements.append(statement)
+
+            event.listen(engine, "before_cursor_execute", capture_select)
+            try:
+                serialized = serialize_paper_graph(db, paper_id, tenant_id=tenant_id)
+            finally:
+                event.remove(engine, "before_cursor_execute", capture_select)
+
+            assert serialized["node_count"] == graph["node_count"]
+            assert serialized["edge_count"] == graph["edge_count"]
+            assert serialized["node_count"] >= 6
+            assert len(statements) <= 6
+    finally:
+        Base.metadata.drop_all(engine)
+        engine.dispose()

@@ -1,5 +1,4 @@
 import re
-from collections import defaultdict
 from typing import Any
 
 
@@ -36,6 +35,23 @@ ALGORITHM_TERMS = [
     "difference-in-differences",
     "instrumental variables",
     "fixed effects",
+    "adam",
+    "adamw",
+    "sgd",
+    "pagerank",
+    "hdbscan",
+    "isolation forest",
+    "unet",
+    "efficientnet",
+    "graph neural network",
+    "graph convolutional network",
+    "graph attention network",
+    "bart",
+    "electra",
+    "deberta",
+    "llama",
+    "diffusion model",
+    "q-learning",
 ]
 
 METRIC_TERMS = [
@@ -55,6 +71,19 @@ METRIC_TERMS = [
     "perplexity",
     "specificity",
     "mape",
+    "auc",
+    "auroc",
+    "roc-auc",
+    "ndcg",
+    "map",
+    "mrr",
+    "mean reciprocal rank",
+    "mean average precision",
+    "rouge-l",
+    "bertscore",
+    "cohen's kappa",
+    "pearson correlation",
+    "spearman correlation",
 ]
 
 DATASET_TERMS = [
@@ -77,7 +106,42 @@ DATASET_TERMS = [
     "bookcorpus",
     "massive text",
     "openbookqa",
+    "superglue",
+    "mnli",
+    "snli",
+    "wmt14",
+    "conll-2003",
+    "ms marco",
+    "beir",
+    "mimic-iii",
+    "citeseer",
+    "pubmed",
+    "ogbn-arxiv",
 ]
+
+CONTEXTUAL_DATASET_PATTERN = re.compile(
+    r"(?P<name>[A-Z][A-Za-z0-9.+-]*"
+    r"(?:\s+(?:[A-Z][A-Za-z0-9.+-]*|of|for|and)){0,3})"
+    r"\s+(?i:datasets?|corpora?|benchmarks?)\b"
+)
+CONTEXTUAL_ALGORITHM_PATTERN = re.compile(
+    r"(?P<name>[A-Z][A-Za-z0-9.+-]*"
+    r"(?:\s+[A-Z][A-Za-z0-9.+-]*){0,2})"
+    r"\s+(?i:algorithms?|optimizers?|classifiers?|regressors?|models?|architectures?)\b"
+)
+METRIC_AT_K_PATTERN = re.compile(
+    r"(?<!\w)(?:n?dcg|precision|recall|f1|auc|roc-auc|mrr|map)"
+    r"@(?:\d+|k)(?!\w)",
+    re.IGNORECASE,
+)
+GENERIC_CONTEXT_NAMES = {
+    "our",
+    "the",
+    "this",
+    "we",
+    "proposed",
+    "baseline",
+}
 
 
 def _clean_sentence(sentence: str) -> str:
@@ -133,12 +197,8 @@ def _extract_keyword_matches(
         sentence_lower = sentence["text"].lower()
 
         for keyword in keywords:
-             pattern = (
-                r"(?<!\w)"
-                + re.escape(keyword.lower())
-                + r"(?!\w)"
-            )
-             if re.search(pattern, sentence_lower):
+            pattern = r"(?<!\w)" + re.escape(keyword.lower()) + r"(?!\w)"
+            if re.search(pattern, sentence_lower):
                 key = (keyword.lower(), sentence["page"])
 
                 if key not in seen:
@@ -150,6 +210,59 @@ def _extract_keyword_matches(
                     seen.add(key)
 
     return found
+
+
+def _extract_contextual_matches(
+    sentences: list[dict[str, Any]],
+    pattern: re.Pattern[str],
+) -> list[dict[str, Any]]:
+    found = []
+    for sentence in sentences:
+        for match in pattern.finditer(sentence["text"]):
+            names = re.split(
+                r"\s+(?:and|or)\s+|,\s*|&",
+                match.group("name"),
+                flags=re.IGNORECASE,
+            )
+            for candidate in names:
+                name = re.sub(r"\s+", " ", candidate).strip(" ,.;:")
+                if not name or name.casefold() in GENERIC_CONTEXT_NAMES:
+                    continue
+                found.append({
+                    "name": name,
+                    "evidence": sentence["text"],
+                    "page": sentence["page"],
+                })
+    return found
+
+
+def _extract_metric_at_k(
+    sentences: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    found = []
+    for sentence in sentences:
+        for match in METRIC_AT_K_PATTERN.finditer(sentence["text"]):
+            found.append({
+                "name": match.group(0),
+                "evidence": sentence["text"],
+                "page": sentence["page"],
+            })
+    return found
+
+
+def _merge_entity_matches(
+    *groups: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    merged = []
+    seen = set()
+    for group in groups:
+        for item in group:
+            name_key = re.sub(r"[^a-z0-9]+", " ", item["name"].casefold()).strip()
+            key = (name_key, item["page"])
+            if name_key and key not in seen:
+                merged.append(item)
+                seen.add(key)
+    return merged
 
 
 def _extract_section_evidence(
@@ -559,9 +672,18 @@ def analyze_paper(extracted_text: str) -> dict[str, Any]:
         ],
     )
 
-    algorithms = _extract_keyword_matches(sentences, ALGORITHM_TERMS)
-    metrics = _extract_keyword_matches(sentences, METRIC_TERMS)
-    datasets = _extract_keyword_matches(sentences, DATASET_TERMS)
+    algorithms = _merge_entity_matches(
+        _extract_keyword_matches(sentences, ALGORITHM_TERMS),
+        _extract_contextual_matches(sentences, CONTEXTUAL_ALGORITHM_PATTERN),
+    )
+    metrics = _merge_entity_matches(
+        _extract_keyword_matches(sentences, METRIC_TERMS),
+        _extract_metric_at_k(sentences),
+    )
+    datasets = _merge_entity_matches(
+        _extract_keyword_matches(sentences, DATASET_TERMS),
+        _extract_contextual_matches(sentences, CONTEXTUAL_DATASET_PATTERN),
+    )
 
     return {
         "analysis_method": "rule_based_scientific_nlp",

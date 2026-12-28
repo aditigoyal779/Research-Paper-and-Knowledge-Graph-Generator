@@ -23,6 +23,14 @@ class SearchCitation(BaseModel):
     quote: str
 
 
+class AnswerReference(SearchCitation):
+    number: int
+    doi: str | None = None
+    publication_year: int | None = None
+    source: str
+    landing_url: str | None = None
+
+
 class SearchResult(BaseModel):
     chunk_id: str
     paper_id: int
@@ -51,4 +59,5 @@ class AnswerResponse(BaseModel):
     answer_method: str
     answer: str
     citations: list[SearchCitation]
+    references: list[AnswerReference]
     evidence: list[SearchResult]

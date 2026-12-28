@@ -1,7 +1,7 @@
 from io import BytesIO
 import logging
 from pathlib import Path
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from neo4j.exceptions import Neo4jError
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
@@ -14,8 +14,13 @@ from app.models.retrieval import PaperChunk, PaperIndexState
 from app.schemas.paper import PaperRead, PaperDetail
 from app.services.pdf_service import store_and_extract_pdf
 from app.services.scientific_analysis import analyze_paper
-from app.services.graph_service import KnowledgeGraphBuilder, serialize_paper_graph
-from app.services.graph_service import serialize_corpus_graph
+from app.services.graph_service import (
+    KnowledgeGraphBuilder,
+    extract_author_evidence,
+    serialize_citation_network,
+    serialize_corpus_graph,
+    serialize_paper_graph,
+)
 from app.services.neo4j_graph import Neo4jGraphStore
 from app.services.library_service import serialize_papers_with_library_state
 from app.core.config import settings
@@ -79,6 +84,7 @@ def _get_tenant_paper(db: Session, paper_id: int, tenant_id: int) -> Paper | Non
 
 @router.post("/upload", response_model=PaperRead, status_code=201)
 async def upload_paper(
+    response: Response,
     file: UploadFile = File(...),
     principal: Principal = Depends(get_current_principal),
     db: Session = Depends(get_db),
@@ -91,6 +97,7 @@ async def upload_paper(
         )
     )
     if existing:
+        response.status_code = 200
         return existing
     paper = Paper(**extracted, tenant_id=principal.tenant_id)
     db.add(paper)
@@ -106,6 +113,7 @@ async def upload_paper(
         )
         if existing is None:
             raise
+        response.status_code = 200
         return existing
     db.refresh(paper)
     return paper
@@ -147,17 +155,30 @@ def get_corpus_graph(
             select(Paper.id).where(Paper.tenant_id == principal.tenant_id)
         ).all()
         try:
-            return Neo4jGraphStore().get_corpus_graph(
+            graph = Neo4jGraphStore().get_corpus_graph(
                 limit=limit,
                 paper_ids=tenant_paper_ids,
             )
         except (Neo4jError, ValueError):
             raise _neo4j_error() from None
-    return serialize_corpus_graph(
+    else:
+        graph = serialize_corpus_graph(
+            db,
+            limit=limit,
+            tenant_id=principal.tenant_id,
+        )
+    for node in graph.get("nodes", []):
+        evidence = node.get("evidence", [])
+        node.setdefault(
+            "paper_count",
+            len({item.get("paper_id") for item in evidence if item.get("paper_id") is not None}),
+        )
+    graph["citation_network"] = serialize_citation_network(
         db,
+        principal.tenant_id,
         limit=limit,
-        tenant_id=principal.tenant_id,
     )
+    return graph
 
 @router.get("/{paper_id}", response_model=PaperDetail)
 def get_paper(
@@ -190,6 +211,12 @@ async def reprocess_paper(
     if not paper:
         raise HTTPException(status_code=404, detail="Paper not found")
 
+    if not paper.storage_path:
+        raise HTTPException(
+            status_code=404,
+            detail="This paper is metadata-only and has no local PDF file.",
+        )
+
     pdf_path = Path(paper.storage_path)
 
     if not pdf_path.is_file():
@@ -201,7 +228,7 @@ async def reprocess_paper(
     content = pdf_path.read_bytes()
 
     upload = UploadFile(
-        filename=paper.filename,
+        filename=paper.filename or "paper.pdf",
         file=BytesIO(content),
     )
 
@@ -249,6 +276,10 @@ def analyze_uploaded_paper(
         )
 
     analysis = analyze_paper(paper.extracted_text)
+    analysis["authors"], analysis["author_extraction_method"] = extract_author_evidence(
+        paper.extracted_text,
+        paper.title,
+    )
 
     return {
         "paper_id": paper.id,
