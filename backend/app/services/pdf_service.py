@@ -140,7 +140,7 @@ def _extract_ocr_page_text(page: pymupdf.Page) -> str:
 
 
 async def store_and_extract_pdf(upload: UploadFile) -> dict:
-    filename = Path(upload.filename or "paper.pdf").name
+    filename = Path((upload.filename or "paper.pdf").replace("\\", "/")).name
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=415, detail="Only PDF files are accepted.")
 
